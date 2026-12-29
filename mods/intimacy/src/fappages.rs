@@ -20,6 +20,7 @@
 //!   dispatching the real in-game `fr1` stripper ped via `bootycall::request_start_companion` with her
 //!   exact skin-tone-matched nipples, areolas, and whitelisted `FEM_GENITALS`!
 
+pub(crate) mod siren;
 use std::cell::UnsafeCell;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -909,9 +910,9 @@ static LUCIA_MODE: AtomicBool = AtomicBool::new(false);
 /// `true` = Lucia takes paying incall clients on Fappages (earns real cash);
 /// `false` = legacy "Hire Male Escorts" mode (Lucia pays cash).
 static LUCIA_CLIENT_MODE: AtomicBool = AtomicBool::new(true);
-static LUCIA_LISTING_TIER: AtomicU8 = AtomicU8::new(LuciaListingTier::Standard as u8);
-static LAST_CLIENT_PING_MS: AtomicU64 = AtomicU64::new(0);
-static NEXT_CLIENT_PING_IDX: AtomicU32 = AtomicU32::new(1);
+/// Default to `Paused` so players aren't unsolicitedly opted into escort mode until they open
+/// Fappages on Lucia's phone. Ambient freeroam banner spam is also disabled completely.
+static LUCIA_LISTING_TIER: AtomicU8 = AtomicU8::new(LuciaListingTier::Paused as u8);
 
 #[inline]
 pub fn is_lucia_mode() -> bool {
@@ -1085,8 +1086,6 @@ const EV_ACCEPT_CI: u32 = 0x5DAF_DC72;
 const EV_ACCEPT_CS: u32 = 0xA67A_ED64;
 const EV_EXIT_CI: u32 = 0x728E_4B44;
 const EV_EXIT_CS: u32 = 0xBF6F_79CF;
-const EV_TEMP_EXIT_CI: u32 = 0xDE4D_21CB;
-const EV_TEMP_EXIT_CS: u32 = 0x15CA_731E;
 
 const TRANS_TO_APP_NEWS: u32 = 0xC2B1_577A; // to_app_news
 const TRANS_TO_NEWS_ARTICLE: u32 = 0xA7AF_70D9; // to_news_article_screen
@@ -1821,6 +1820,7 @@ pub fn is_open() -> bool {
 
 #[inline]
 pub fn wants_book_prompt() -> bool {
+    if siren::open() {return siren::wants_prompt();}
     VIEW_STATE.load(Ordering::Acquire) == FappagesView::AdDetail as u8 && is_cellphone_active()
 }
 
@@ -1860,7 +1860,8 @@ pub fn step_book_input(now_ms: u64, any_book_held: bool, any_book_pressed: bool,
         }
         return false;
     }
-    if any_book_pressed || prompt_triggered {
+    let siren_accept = siren::open() && siren::take_accept();
+    if any_book_pressed || prompt_triggered || siren_accept {
         BOOK_INPUT_ARMED.store(false, Ordering::Release);
         return true;
     }
@@ -1868,6 +1869,7 @@ pub fn step_book_input(now_ms: u64, any_book_held: bool, any_book_pressed: bool,
 }
 
 pub fn active_ad_book_prompt_label() -> Option<String> {
+    if siren::wants_prompt() {return siren::prompt();}
     if !wants_book_prompt() {
         return None;
     }
@@ -1915,37 +1917,50 @@ fn sync_roster_for_protagonist(is_lucia: bool) {
             bbc_mods::pause_entries::set_label(TXT_AD_SUBTITLE_BASE + idx, Some(sub));
             bbc_mods::pause_entries::set_label(TXT_AD_BODY_BASE + idx, Some(body));
         } else if client_mode && tier == LuciaListingTier::VipHighRoller {
-            let rate = effective_ad_rate(i);
-            let kind = FAPPAGES_LUCIA_CLIENT_KINDS[i];
-            if let Ok(hl) = std::ffi::CString::new(format!(
-                "{} — {} (+${rate} VIP{})",
-                ad.display_name.to_uppercase(),
-                kind.short_label().to_uppercase(),
-                if kind == ClientRequestKind::PoleShow { " + TIPS" } else { "" }
-            )) {
-                bbc_mods::pause_entries::set_label(TXT_AD_HEADLINE_BASE + idx, Some(Box::leak(hl.into_boxed_c_str())));
-            }
-            if let Ok(sub) = std::ffi::CString::new(format!(
-                "VIP Request: {}  |  Pays +${rate} Cash  |  Ready Now",
-                kind.short_label()
-            )) {
-                bbc_mods::pause_entries::set_label(TXT_AD_SUBTITLE_BASE + idx, Some(Box::leak(sub.into_boxed_c_str())));
-            }
-            if let Ok(body) = std::ffi::CString::new(format!(
-                "~g~[ACCEPT VIP CLIENT — EARN +${rate}] Press ~INPUT_CELLPHONE_SELECT~ (A / Enter) to Reply on WhatUp!~s~~n~~n~~b~VIP HIGH-ROLLER REQUEST >> {}~s~~n~~n~{} saw your VIP Fappages listing and is ready to come over to your apartment right now for a {} — paying ~g~+${rate} cash~s~{}.",
-                kind.short_label().to_uppercase(),
-                ad.display_name,
-                kind.short_label(),
-                if kind == ClientRequestKind::PoleShow {
-                    " plus live 3D cash tips at your pole (and +$250 if upgraded to full VIP)"
-                } else if kind == ClientRequestKind::LapDance {
-                    " (plus +$250 if upgraded to a full VIP session)"
-                } else {
-                    " straight into your wallet on completion"
-                }
-            )) {
-                bbc_mods::pause_entries::set_label(TXT_AD_BODY_BASE + idx, Some(Box::leak(body.into_boxed_c_str())));
-            }
+            // Allocate VIP label CStrings at most once per process (zero heap leak on repeated switches).
+            static VIP_LABELS: std::sync::OnceLock<Vec<(std::ffi::CString, std::ffi::CString, std::ffi::CString)>> =
+                std::sync::OnceLock::new();
+            let vip_table = VIP_LABELS.get_or_init(|| {
+                FAPPAGES_LUCIA_CLIENT_ADS
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_i, slot_ad)| {
+                        let rate = FAPPAGES_LUCIA_CLIENT_VIP_RATES[slot_i];
+                        let kind = FAPPAGES_LUCIA_CLIENT_KINDS[slot_i];
+                        let hl = std::ffi::CString::new(format!(
+                            "{} — {} (+${rate} VIP{})",
+                            slot_ad.display_name.to_uppercase(),
+                            kind.short_label().to_uppercase(),
+                            if kind == ClientRequestKind::PoleShow { " + TIPS" } else { "" }
+                        ))
+                        .unwrap_or_else(|_| slot_ad.headline_cstr.to_owned());
+                        let sub = std::ffi::CString::new(format!(
+                            "VIP Request: {}  |  Pays +${rate} Cash  |  Ready Now",
+                            kind.short_label()
+                        ))
+                        .unwrap_or_else(|_| slot_ad.subtitle_cstr.to_owned());
+                        let body = std::ffi::CString::new(format!(
+                            "~g~[ACCEPT VIP CLIENT — EARN +${rate}] Press ~INPUT_CELLPHONE_SELECT~ (A / Enter) to Reply on WhatUp!~s~~n~~n~~b~VIP HIGH-ROLLER REQUEST >> {}~s~~n~~n~{} saw your VIP Fappages listing and is ready to come over to your apartment right now for a {} — paying ~g~+${rate} cash~s~{}.",
+                            kind.short_label().to_uppercase(),
+                            slot_ad.display_name,
+                            kind.short_label(),
+                            if kind == ClientRequestKind::PoleShow {
+                                " plus live 3D cash tips at your pole (and +$250 if upgraded to full VIP)"
+                            } else if kind == ClientRequestKind::LapDance {
+                                " (plus +$250 if upgraded to a full VIP session)"
+                            } else {
+                                " straight into your wallet on completion"
+                            }
+                        ))
+                        .unwrap_or_else(|_| slot_ad.body_cstr.to_owned());
+                        (hl, sub, body)
+                    })
+                    .collect()
+            });
+            let (hl, sub, body) = &vip_table[i];
+            bbc_mods::pause_entries::set_label(TXT_AD_HEADLINE_BASE + idx, Some(hl.as_c_str()));
+            bbc_mods::pause_entries::set_label(TXT_AD_SUBTITLE_BASE + idx, Some(sub.as_c_str()));
+            bbc_mods::pause_entries::set_label(TXT_AD_BODY_BASE + idx, Some(body.as_c_str()));
         } else {
             bbc_mods::pause_entries::set_label(TXT_AD_HEADLINE_BASE + idx, Some(ad.headline_cstr));
             bbc_mods::pause_entries::set_label(TXT_AD_SUBTITLE_BASE + idx, Some(ad.subtitle_cstr));
@@ -1962,6 +1977,7 @@ fn sync_roster_for_protagonist(is_lucia: bool) {
 
 /// Registers all static Fappages Backpage classifieds text labels via `bbc_mods::pause_entries`.
 pub fn register_labels() {
+    siren::labels();
     bbc_mods::pause_entries::set_label(TXT_FAPPAGES_APP_NAME, Some(c"Fappages"));
     bbc_mods::pause_entries::set_label(TXT_FAPPAGES_BACK, Some(c"Back"));
     sync_roster_for_protagonist(is_lucia_mode());
@@ -1987,6 +2003,13 @@ fn apply_stock_news_overrides(enable: bool) {
         bbc_mods::pause_entries::set_label(STOCK_LABEL_BREAKING_NEWS, None);
         bbc_mods::pause_entries::set_label(STOCK_LABEL_CAF_GOBACK, None);
     }
+}
+
+pub(super) fn leave_phone_screen() {
+    clear_tile_focus();
+    // This banner is shared with Pester and Siren. Never notify a closing UI.
+    CUSTOM_BANNER_LABEL.store(0, Ordering::Release);
+    close_fappages_state();
 }
 
 fn close_fappages_state() {
@@ -2081,23 +2104,21 @@ unsafe extern "win64" fn fappages_dynamic_list_populate_range(this: usize, start
         unsafe { core::mem::transmute(b + RVA_DYNAMIC_LIST_GET_SLOT) };
     let set_elem: unsafe extern "win64" fn(usize, u32, u32, *const UiDataModelPathBuf, *const u32) =
         unsafe { core::mem::transmute(b + RVA_DYNAMIC_LIST_SET_ELEMENT) };
-    let total = unsafe { rd::<u32>(this + 0x128) }
-        .unwrap_or(AD_COUNT as u32)
-        .min(AD_COUNT as u32);
-    if total == 0 {
-        return;
-    }
-
+    let range = siren::list_range(this);
+    let limit = range.map_or(AD_COUNT, |(_, count)| count) as u32;
+    let total = unsafe { rd::<u32>(this + 0x128) }.unwrap_or(limit).min(limit);
+    if total == 0 { return; }
     let populate_one = |idx: u32| {
+        if idx >= total { return; }
         let i = idx as usize;
-        if i >= AD_COUNT {
-            return;
-        }
         let slot = unsafe { get_slot(this, idx) };
         if slot == u32::MAX {
             return;
         }
-        let mut path = UiDataModelPathBuf::pair(HASH_ROOT_FAPPAGES, HASH_FIELD_ADS[i]);
+        let mut path = match range {
+            Some((first, _)) => siren::row_path(first, i),
+            None => UiDataModelPathBuf::pair(HASH_ROOT_FAPPAGES, HASH_FIELD_ADS[i]),
+        };
         path.fix_span_ptr();
         let prefab_hash = if idx == 0 {
             HASH_TPL_BREAKING_NEWS_CI
@@ -2122,7 +2143,7 @@ unsafe extern "win64" fn fappages_dynamic_list_populate_range(this: usize, start
     }
 }
 
-unsafe fn init_articles_dynamic_list(b: usize) -> Option<usize> {
+unsafe fn init_articles_dynamic_list(b: usize, list_ptr: usize, count: u32) -> Option<usize> {
     let get_par_struct: unsafe extern "win64" fn() -> usize =
         unsafe { core::mem::transmute(b + RVA_DYNAMIC_LIST_GET_PAR_STRUCT) };
     let dyn_list_par = unsafe { get_par_struct() };
@@ -2141,14 +2162,16 @@ unsafe fn init_articles_dynamic_list(b: usize) -> Option<usize> {
         return None;
     }
     let clone_vt = DYNAMIC_LIST_VTABLE_CLONE.get();
-    unsafe {
-        for i in 0..24 {
-            (*clone_vt)[i] = rd::<usize>(src_vt + i * 8).unwrap_or(0);
+    // Initialize the shared vtable only for the first (Fappages) list.
+    if siren::list_range(list_ptr).is_none() {
+        unsafe {
+            for i in 0..24 {
+                (*clone_vt)[i] = rd::<usize>(src_vt + i * 8).unwrap_or(0);
+            }
+            (*clone_vt)[4] = fappages_dynamic_list_populate_range as *const () as usize;
         }
-        (*clone_vt)[4] = fappages_dynamic_list_populate_range as *const () as usize;
     }
 
-    let list_ptr = unsafe { core::ptr::addr_of_mut!((*ROOT_DATA.get()).news.articles_list) as usize };
     let ctor: unsafe extern "win64" fn(usize) -> usize =
         unsafe { core::mem::transmute(b + RVA_DYNAMIC_LIST_CTOR) };
     unsafe {
@@ -2158,22 +2181,22 @@ unsafe fn init_articles_dynamic_list(b: usize) -> Option<usize> {
 
     let resize_elems: unsafe extern "win64" fn(usize, u32) =
         unsafe { core::mem::transmute(b + RVA_DYNAMIC_LIST_RESIZE) };
-    unsafe { resize_elems(list_ptr + 0x100, AD_COUNT as u32) };
+    unsafe { resize_elems(list_ptr + 0x100, count) };
 
     let elem_count = unsafe { rd::<u32>(list_ptr + 0x104) }.unwrap_or(0);
     let elem_data = unsafe { rd::<usize>(list_ptr + 0x108) }.unwrap_or(0);
-    if elem_count != AD_COUNT as u32 || !is_valid_ptr(elem_data) {
+    if elem_count != count || !is_valid_ptr(elem_data) {
         tracing::warn!("intimacy/fappages: fwuiDynamicList ResizeElements failed (count={elem_count}, data={elem_data:#x})");
         return None;
     }
 
     unsafe {
         ((list_ptr + 0x118) as *mut u32).write(0);
-        ((list_ptr + 0x11C) as *mut u32).write(AD_COUNT as u32);
+        ((list_ptr + 0x11C) as *mut u32).write(count);
         ((list_ptr + 0x120) as *mut u32).write(0);
         ((list_ptr + 0x124) as *mut u32).write(0);
-        ((list_ptr + 0x128) as *mut u32).write(AD_COUNT as u32);
-        fappages_dynamic_list_populate_range(list_ptr, 0, AD_COUNT as u32);
+        ((list_ptr + 0x128) as *mut u32).write(count);
+        fappages_dynamic_list_populate_range(list_ptr, 0, count);
     }
 
     Some(dyn_list_par)
@@ -2211,7 +2234,8 @@ pub fn ensure_registered_ui_thread() -> bool {
     }
 
     let ok = unsafe {
-        let Some(dyn_list_par) = init_articles_dynamic_list(b) else {
+        let list_ptr = core::ptr::addr_of_mut!((*ROOT_DATA.get()).news.articles_list) as usize;
+        let Some(dyn_list_par) = init_articles_dynamic_list(b, list_ptr, AD_COUNT as u32) else {
             REGISTERING.store(false, Ordering::Release);
             return false;
         };
@@ -2426,11 +2450,17 @@ pub unsafe fn inject_homescreen_tile(b: usize, creator: usize, container: usize)
         return;
     }
     let count_before = unsafe { rd::<u32>(container + 0x16C).unwrap_or(0) };
+    unsafe { insert_tile(b, creator, container, count_before, HASH_ROOT_FAPPAGES, HASH_FIELD_HOME_TILE) };
+    let count_after = unsafe { rd::<u32>(container + 0x16C).unwrap_or(0) };
+    tracing::info!("intimacy/fappages: injected native Fappages home screen tile (count {count_before} -> {count_after})");
+}
+
+unsafe fn insert_tile(b: usize, creator: usize, container: usize, count_before: u32, root: u32, field: u32) {
     let mut ctx = PathDataContext {
         vtable: b + RVA_UI_PATH_DATA_CONTEXT_VTABLE,
         refcount: 1,
         _pad: 0,
-        path: UiDataModelPathBuf::pair(HASH_ROOT_FAPPAGES, HASH_FIELD_HOME_TILE),
+        path: UiDataModelPathBuf::pair(root, field),
     };
     ctx.path.fix_span_ptr();
     let desc = UiItemDesc {
@@ -2444,8 +2474,6 @@ pub unsafe fn inject_homescreen_tile(b: usize, creator: usize, container: usize)
     let create_item: unsafe extern "win64" fn(usize, usize, *const UiItemDesc, u32) =
         unsafe { core::mem::transmute(b + RVA_UI_ITEM_CREATOR_CREATE_ITEM) };
     unsafe { create_item(creator, container, &desc, count_before) };
-    let count_after = unsafe { rd::<u32>(container + 0x16C).unwrap_or(0) };
-    tracing::info!("intimacy/fappages: injected native Fappages home screen tile (count {count_before} -> {count_after})");
 }
 
 #[inline]
@@ -2472,7 +2500,7 @@ fn is_fappages_news_prop(prop_hash: u32) -> bool {
 /// `[FappagesRoot, _news, <prop>]` so link & unlink stay 100% symmetric and the game's real News app
 /// remains completely untouched whenever Fappages is closed.
 pub unsafe fn maybe_redirect_news_path(path_ptr: usize) -> bool {
-    if !is_open() || !should_expose_fappages() || !is_valid_ptr(path_ptr) {
+    if !(siren::open() || (is_open() && should_expose_fappages())) || !is_valid_ptr(path_ptr) {
         return false;
     }
     let Some(span_ptr) = (unsafe { rd::<usize>(path_ptr) }) else {
@@ -2497,10 +2525,16 @@ pub unsafe fn maybe_redirect_news_path(path_ptr: usize) -> bool {
         return false;
     }
 
+    let (target, field) = if siren::open() {
+        let Some(binding) = siren::binding(h1) else { return false };
+        binding
+    } else {
+        (HASH_ROOT_FAPPAGES, HASH_FIELD_NEWS)
+    };
     unsafe {
         let hashes_ptr = (path_ptr + 0x10) as *mut u32;
-        core::ptr::write(hashes_ptr.add(0), HASH_ROOT_FAPPAGES);
-        core::ptr::write(hashes_ptr.add(1), HASH_FIELD_NEWS);
+        core::ptr::write(hashes_ptr.add(0), target);
+        core::ptr::write(hashes_ptr.add(1), field);
         core::ptr::write(hashes_ptr.add(2), h1);
         core::ptr::write(path_ptr as *mut usize, hashes_ptr as usize);
         core::ptr::write((path_ptr + 0x08) as *mut usize, 3usize);
@@ -2509,7 +2543,7 @@ pub unsafe fn maybe_redirect_news_path(path_ptr: usize) -> bool {
 
     if LOGGED_REDIRECTS.load(Ordering::Relaxed) < 32 {
         LOGGED_REDIRECTS.fetch_add(1, Ordering::Relaxed);
-        tracing::info!("intimacy/fappages: routed UiNewsApp.{h1:#010x} -> FappagesRoot._news.{h1:#010x}");
+        tracing::info!("intimacy/fappages: routed UiNewsApp.{h1:#010x} -> {target:#010x}.{field:#010x}.{h1:#010x}");
     }
     true
 }
@@ -2544,7 +2578,7 @@ fn ad_index_from_uid(uid: u32) -> Option<usize> {
 
 #[inline]
 fn is_exit_event_hash(h: u32) -> bool {
-    matches!(h, EV_EXIT_CI | EV_EXIT_CS | EV_TEMP_EXIT_CI | EV_TEMP_EXIT_CS)
+    matches!(h, EV_EXIT_CI | EV_EXIT_CS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2682,6 +2716,7 @@ pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
 /// Called from `lib.rs::tick_frame` when the player activates the native `"Text <Name> to Book"` `CUiPrompt`
 /// on `app_news_article`. Closes Fappages cleanly and opens the chosen stripper's native WhatUp! booking chat!
 pub fn on_book_prompt_triggered() {
+    if siren::open() {return siren::book();}
     if VIEW_STATE.load(Ordering::Acquire) != FappagesView::AdDetail as u8 {
         return;
     }
@@ -2754,48 +2789,8 @@ pub fn tick() {
         };
         LUCIA_LISTING_TIER.store(new_tier as u8, Ordering::Release);
         sync_roster_for_protagonist(is_lucia_mode());
-        LAST_CLIENT_PING_MS.store(crate::now_ms(), Ordering::Release);
         crate::undress::request_toast("FAPPAGES LISTING", new_tier.status_label(), 4.0);
         tracing::info!("intimacy/fappages: Lucia listing tier updated -> {new_tier:?}");
-    }
-
-    // Periodic incoming Fappages client notification pings while Lucia's listing is Online in free-roam.
-    if is_lucia_client_mode_active()
-        && lucia_listing_tier() != LuciaListingTier::Paused
-        && !is_cellphone_active()
-        && !crate::is_scene_active()
-        && !crate::native_ui::is_modal_open()
-        && crate::bootycall::active_companion_ped().is_none()
-        && !crate::escort::is_active_dance_or_solicit_fast()
-        && !crate::strip_club::is_on_shift()
-    {
-        let now = crate::now_ms();
-        let last = LAST_CLIENT_PING_MS.load(Ordering::Relaxed);
-        if last == 0 {
-            // Wait ~45s after first entering free-roam before the first ambient ping.
-            LAST_CLIENT_PING_MS.store(now.saturating_sub(65_000), Ordering::Relaxed);
-        } else if now.saturating_sub(last) >= 110_000 {
-            LAST_CLIENT_PING_MS.store(now, Ordering::Release);
-            let slot = 1 + ((NEXT_CLIENT_PING_IDX.fetch_add(1, Ordering::Relaxed) as usize) % (AD_COUNT - 1));
-            let ad = &FAPPAGES_LUCIA_CLIENT_ADS[slot];
-            let kind = FAPPAGES_LUCIA_CLIENT_KINDS[slot];
-            let rate = effective_ad_rate(slot);
-            crate::rva::play_text_alert_sound();
-            crate::undress::request_toast(
-                "FAPPAGES CLIENT REQUEST",
-                &format!(
-                    "{} wants a {} at your apartment (+${rate}). Open Fappages on your phone to accept!",
-                    ad.display_name,
-                    kind.short_label()
-                ),
-                5.0,
-            );
-            tracing::info!(
-                "intimacy/fappages: incoming client alert -> '{}' ({:?}, +${rate})",
-                ad.display_name,
-                kind
-            );
-        }
     }
 
     // Flush deferred detail-view DataModel notifications safely from main thread (`tid != ui_owner_tid`).

@@ -544,6 +544,14 @@ pub const ENTRY_PUT_PIECE: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56];
 pub const RVA_ITEM_DEF: usize = 0x0006_5FB0;
 pub const ENTRY_ITEM_DEF: &[u8] = &[0x0F, 0xB6, 0xC1, 0x48, 0x8D, 0x0C, 0x40, 0xC1, 0xE1, 0x04, 0x48, 0x03];
 
+/// `CSkinTone` (`0x1427BE5E0`) and `CSkinBase` (`0x1427BE570`) record lookups, same as VI Body Studio
+/// (`vi-body` `read_live_skin_chromo`). Checked on use, so a mismatch only
+/// disables skin matching.
+pub const RVA_LOOKUP_SKIN_TONE_RECORD: usize = 0x027B_E5E0;
+pub const ENTRY_LOOKUP_SKIN_TONE_RECORD: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27, 0x00, 0x00, 0x00, 0x8D, 0x48, 0xFF];
+pub const RVA_LOOKUP_SKIN_BASE_RECORD: usize = 0x027B_E570;
+pub const ENTRY_LOOKUP_SKIN_BASE_RECORD: &[u8] = &[0x44, 0x8B, 0x0D, 0x59, 0x7C, 0x21, 0x08, 0x4C, 0x8D, 0x05];
+
 pub const RVA_LOCK: usize = 0x0000_4B40;
 pub const RVA_UNLOCK: usize = 0x04D9_DAB0;
 pub const ENTRY_UNLOCK: &[u8] = &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10];
@@ -954,6 +962,29 @@ pub const ENTRY_USE_PTFX_ASSET: &[u8] =
 pub const RVA_START_PTFX_NL_COORD: usize = 0x03C2_22E0;
 pub const ENTRY_START_PTFX_NL_COORD: &[u8] =
     &[0x56, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0xC4, 0xC1, 0x78, 0x28];
+/// Native non-looped PTFX colour tint & alpha overrides (`0x03C2_3480` -> `0x0298_4F80`,
+/// `0x03C2_3490` -> `0x0298_4FA0`, consumed & reset by `ptfxScript::ApplyNonLoopedOverrides` `0x142984DD0`).
+pub const RVA_SET_PTFX_NL_COLOUR: usize = 0x03C2_3480;
+pub const ENTRY_SET_PTFX_NL_COLOUR: &[u8] = &[0xE9, 0xFB, 0x1A, 0xD6, 0xFE];
+pub const RVA_SET_PTFX_NL_ALPHA: usize = 0x03C2_3490;
+pub const ENTRY_SET_PTFX_NL_ALPHA: &[u8] = &[0xE9, 0x0B, 0x1B, 0xD6, 0xFE];
+/// Native looped PTFX coordinate playback, tint/alpha/offset updates & clean script-resource stop
+/// (1.0.2.1 disassembly verified: `0x03C2_30B0` -> `0x03C2_2EE0` returns `i32` handle `> 0`;
+/// `0x03C2_2590` clears force flag via `0x142985450` and removes the script resource cleanly).
+pub const RVA_START_PTFX_LOOPED_COORD: usize = 0x03C2_30B0;
+pub const ENTRY_START_PTFX_LOOPED_COORD: &[u8] =
+    &[0x56, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0xC4, 0xC1, 0x78, 0x28];
+pub const RVA_SET_PTFX_LOOPED_COLOUR: usize = 0x03C2_1A40;
+pub const ENTRY_SET_PTFX_LOOPED_COLOUR: &[u8] =
+    &[0x48, 0x83, 0xEC, 0x38, 0xC4, 0xE3, 0x71, 0x21, 0xC2, 0x10];
+pub const RVA_SET_PTFX_LOOPED_ALPHA: usize = 0x03C2_1A70;
+pub const ENTRY_SET_PTFX_LOOPED_ALPHA: &[u8] = &[0xE9, 0x6B, 0x3B, 0xD6, 0xFE];
+pub const RVA_SET_PTFX_LOOPED_OFFSETS: usize = 0x03C2_19A0;
+pub const ENTRY_SET_PTFX_LOOPED_OFFSETS: &[u8] =
+    &[0x48, 0x83, 0xEC, 0x48, 0xC4, 0xC1, 0x78, 0x28, 0x00, 0x4C];
+pub const RVA_STOP_PTFX_LOOPED: usize = 0x03C2_2590;
+pub const ENTRY_STOP_PTFX_LOOPED: &[u8] =
+    &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x85, 0xC9, 0x7E, 0x28, 0x31];
 
 /// Verified native jump/climb stage-blocking detours & club shift staff/trespass RVAs (1.0.2.1).
 /// - `RVA_IS_JUMP_OR_CLIMB_BLOCKED` (`0x009F_5140`, 7-byte RIP-free prologue): checks the 96-bit
@@ -1368,7 +1399,7 @@ pub fn check_bytes(addr: usize, expected: &[u8]) -> bool {
     slice == expected
 }
 
-fn is_committed_exec(addr: usize, len: usize) -> bool {
+pub(super) fn is_committed_exec(addr: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
         PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
@@ -1400,7 +1431,7 @@ fn is_committed_exec(addr: usize, len: usize) -> bool {
         && region_end >= end
 }
 
-fn is_committed_read(addr: usize, len: usize) -> bool {
+pub(crate) fn is_committed_read(addr: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
@@ -1553,6 +1584,13 @@ pub fn verify_all_entries(b: usize) -> Result<(), String> {
         ("HasNamedPtfx", RVA_HAS_NAMED_PTFX, ENTRY_HAS_NAMED_PTFX),
         ("UsePtfxAsset", RVA_USE_PTFX_ASSET, ENTRY_USE_PTFX_ASSET),
         ("StartPtfxNonLoopedCoord", RVA_START_PTFX_NL_COORD, ENTRY_START_PTFX_NL_COORD),
+        ("SetPtfxNonLoopedColour", RVA_SET_PTFX_NL_COLOUR, ENTRY_SET_PTFX_NL_COLOUR),
+        ("SetPtfxNonLoopedAlpha", RVA_SET_PTFX_NL_ALPHA, ENTRY_SET_PTFX_NL_ALPHA),
+        ("StartPtfxLoopedCoord", RVA_START_PTFX_LOOPED_COORD, ENTRY_START_PTFX_LOOPED_COORD),
+        ("SetPtfxLoopedColour", RVA_SET_PTFX_LOOPED_COLOUR, ENTRY_SET_PTFX_LOOPED_COLOUR),
+        ("SetPtfxLoopedAlpha", RVA_SET_PTFX_LOOPED_ALPHA, ENTRY_SET_PTFX_LOOPED_ALPHA),
+        ("SetPtfxLoopedOffsets", RVA_SET_PTFX_LOOPED_OFFSETS, ENTRY_SET_PTFX_LOOPED_OFFSETS),
+        ("StopPtfxLooped", RVA_STOP_PTFX_LOOPED, ENTRY_STOP_PTFX_LOOPED),
         ("CEntity::SetPosition", RVA_ENTITY_SET_POSITION, ENTRY_ENTITY_SET_POSITION),
         ("EveryFrameStreamTick", RVA_EVERY_FRAME_STREAM, ENTRY_EVERY_FRAME_STREAM),
         ("Native::GET_GAME_TIMER", RVA_NATIVE_GET_GAME_TIMER, ENTRY_NATIVE_SIMPLE_TIMER),
@@ -1742,6 +1780,13 @@ pub fn verify_all_entries(b: usize) -> Result<(), String> {
         ("PTFX::HasNamedAsset", RVA_HAS_NAMED_PTFX, ENTRY_HAS_NAMED_PTFX),
         ("PTFX::UseAsset", RVA_USE_PTFX_ASSET, ENTRY_USE_PTFX_ASSET),
         ("PTFX::StartNonLoopedAtCoord", RVA_START_PTFX_NL_COORD, ENTRY_START_PTFX_NL_COORD),
+        ("PTFX::SetNonLoopedColour", RVA_SET_PTFX_NL_COLOUR, ENTRY_SET_PTFX_NL_COLOUR),
+        ("PTFX::SetNonLoopedAlpha", RVA_SET_PTFX_NL_ALPHA, ENTRY_SET_PTFX_NL_ALPHA),
+        ("PTFX::StartLoopedAtCoord", RVA_START_PTFX_LOOPED_COORD, ENTRY_START_PTFX_LOOPED_COORD),
+        ("PTFX::SetLoopedColour", RVA_SET_PTFX_LOOPED_COLOUR, ENTRY_SET_PTFX_LOOPED_COLOUR),
+        ("PTFX::SetLoopedAlpha", RVA_SET_PTFX_LOOPED_ALPHA, ENTRY_SET_PTFX_LOOPED_ALPHA),
+        ("PTFX::SetLoopedOffsets", RVA_SET_PTFX_LOOPED_OFFSETS, ENTRY_SET_PTFX_LOOPED_OFFSETS),
+        ("PTFX::StopLooped", RVA_STOP_PTFX_LOOPED, ENTRY_STOP_PTFX_LOOPED),
         ("IsJumpOrClimbBlocked", RVA_IS_JUMP_OR_CLIMB_BLOCKED, ENTRY_IS_JUMP_OR_CLIMB_BLOCKED),
         ("IsPosInRestrictedClimbZone", RVA_IS_POS_IN_RESTRICTED_CLIMB_ZONE, ENTRY_IS_POS_IN_RESTRICTED_CLIMB_ZONE),
         ("ProcessPedBlockingPushOut", RVA_PROCESS_PED_BLOCKING_PUSH_OUT, ENTRY_PROCESS_PED_BLOCKING_PUSH_OUT),
@@ -2881,6 +2926,10 @@ pub fn entity_interior_location(ent: usize) -> u32 {
 /// `(x, y, floor_z + 0.95)` only if solid floor exists on the same floor (`[ref_z - 1.80, ref_z + 0.35]`)
 /// and there is no solid ceiling/wall blocking the ped torso at `floor_z + 0.40 .. floor_z + 1.65`.
 pub fn probe_floor_stand_pos(x: f32, y: f32, ref_z: f32) -> Option<Vec3> {
+    probe_clear_floor(x, y, ref_z).map(|floor| Vec3::new(x, y, floor.z + 0.95))
+}
+
+pub(crate) fn probe_clear_floor(x: f32, y: f32, ref_z: f32) -> Option<Vec3> {
     let hit = probe_world_ray(
         Vec3::new(x, y, ref_z + 0.50),
         Vec3::new(x, y, ref_z - 2.20),
@@ -2900,7 +2949,7 @@ pub fn probe_floor_stand_pos(x: f32, y: f32, ref_z: f32) -> Option<Vec3> {
     if headroom_blocked {
         return None;
     }
-    Some(Vec3::new(x, y, hit.z + 0.95))
+    Some(hit)
 }
 
 /// Scans `CDoorSystemData::sm_Pool` (`0x07C2_2DF0`) for real live doors on the same floor as
@@ -3285,19 +3334,20 @@ pub unsafe fn script_cam_destroy_locked(cam_id: i32) {
 
 /// Posts a native in-game Type 1 on-screen feed toast (`0x14225C6F0`, verified against `game_scarlett_master.exe`).
 /// Safe no-op if the game's feed system is not initialized yet.
-pub unsafe fn post_feed_toast_locked(title: &std::ffi::CStr, body: &std::ffi::CStr, duration_secs: f32) -> bool {
+/// Returns the feed handle (> 0), or 0 when nothing was posted.
+pub unsafe fn post_feed_toast_locked(title: &std::ffi::CStr, body: &std::ffi::CStr, duration_secs: f32) -> u32 {
     let b = base();
     if b == 0 {
-        return false;
+        return 0;
     }
-    let Some(guard) = (unsafe { rd::<i32>(b + RVA_FEED_GUARD) }) else { return false };
+    let Some(guard) = (unsafe { rd::<i32>(b + RVA_FEED_GUARD) }) else { return 0 };
     // MSVC thread-safe static guard: 0 = uninit, -1 = initializing, any other value = built.
     if ((guard.wrapping_add(1)) & !1) == 0 {
-        return false;
+        return 0;
     }
-    let Some(feed_obj) = (unsafe { rd::<usize>(b + RVA_FEED_OBJ_PTR) }) else { return false };
+    let Some(feed_obj) = (unsafe { rd::<usize>(b + RVA_FEED_OBJ_PTR) }) else { return 0 };
     if !is_valid_ptr(feed_obj) {
-        return false;
+        return 0;
     }
 
     #[repr(C, align(16))]
@@ -3313,11 +3363,17 @@ pub unsafe fn post_feed_toast_locked(title: &std::ffi::CStr, body: &std::ffi::CS
         std::ptr::write_unaligned(p.add(0x60) as *mut *const i8, title.as_ptr());
         std::ptr::write_unaligned(p.add(0x68) as *mut *const i8, body.as_ptr());
 
-        let post: unsafe extern "system" fn(usize, *const FeedMsgType1) =
+        // Tail-calls the same `PostItem` (`0x141CA1CD0`) as the modal path, which returns the item's handle.
+        let post: unsafe extern "system" fn(usize, *const FeedMsgType1) -> u32 =
             std::mem::transmute(b + RVA_FEED_POST_TYPE1);
-        post(feed_obj, &msg);
+        post(feed_obj, &msg)
     }
-    true
+}
+
+/// Cancels one Type 1 feed toast by handle, whether it is on screen or still waiting its turn.
+/// No-op when it already expired: the game looks the handle up before touching anything.
+pub unsafe fn dismiss_feed_toast_locked(handle: u32) {
+    unsafe { dismiss_feed_item_locked(1, handle) }
 }
 
 /// Posts a 100% native in-game Modal Choice Dialog (`FeedsRoot.ModalDialogFeed`, Channel 7) using
@@ -3387,6 +3443,10 @@ pub unsafe fn post_modal_dialog_locked(
 
 /// Dismisses a live the Xbox title native Modal Dialog (Channel 7) cleanly by handle (`0x14225D290`).
 pub unsafe fn dismiss_modal_dialog_locked(handle: u32) {
+    unsafe { dismiss_feed_item_locked(7, handle) }
+}
+
+unsafe fn dismiss_feed_item_locked(channel: u32, handle: u32) {
     if handle == 0 {
         return;
     }
@@ -3405,7 +3465,7 @@ pub unsafe fn dismiss_modal_dialog_locked(handle: u32) {
     unsafe {
         let dismiss: unsafe extern "system" fn(usize, u32, u32) =
             std::mem::transmute(b + RVA_FEED_DISMISS);
-        dismiss(feed_obj, 7, handle);
+        dismiss(feed_obj, channel, handle);
     }
 }
 
@@ -4473,7 +4533,7 @@ pub unsafe fn create_native_blip_at_coords_locked(
             set_sprite(cblip, sprite_hash, 1);
         }
         if !label.is_empty() {
-            if let Ok(clabel) = std::ffi::CString::new(label.replace('\0', "")) {
+            if let Ok(clabel) = std::ffi::CString::new(bbc_mods::lang::tr(label).replace('\0', "")) {
                 #[repr(C, align(16))]
                 struct BlipNameBuf([u8; 0x30]);
                 let mut buf = BlipNameBuf([0u8; 0x30]);
@@ -4766,6 +4826,21 @@ pub unsafe fn remove_player_cash_locked(amount_usd: u32) -> Option<CashDeductRes
 /// `CControlMgr::UpdateIdleCheck()` (`0x14085EA30`, called at `0x14085E819` right after
 /// `CControl::Update()` `0x142232FF0` and VODKA/LARP's `native_actions` hook finish — BEFORE
 /// Weapon Wheel, Cellphone, HUD, Camera, Movement, or `scrThread` read any input!).
+pub const RVA_SET_CURRENT_PED_WEAPON: usize = 0x04AA_2E50;
+pub const UNARMED_SPEC_HASH: u32 = 0x5595_784F;
+
+/// Switches `ped` to unarmed (`UNARMED_SPEC_HASH`), holstering any equipped weapon
+/// back into inventory/pocket without removing it.
+pub fn holster_ped_weapon(ped: usize) {
+    let b = base();
+    if b == 0 || !is_valid_ptr(ped) {
+        return;
+    }
+    let f: unsafe extern "win64" fn(usize, u32, u8, u32, u8, u8, u32) =
+        unsafe { std::mem::transmute(b + RVA_SET_CURRENT_PED_WEAPON) };
+    unsafe { f(ped, UNARMED_SPEC_HASH, 1, 0, 0, 0, 0) };
+}
+
 pub const RVA_CONTROL_UPDATE: usize = 0x0085_EA30;
 pub const ENTRY_CONTROL_UPDATE: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38];
 
@@ -4877,6 +4952,7 @@ pub unsafe fn lock_gameplay_controls_for_frame(mode: ControlLockMode) {
     // Resolve all target inputs BEFORE locking `map + 0x08` (`hash_to_input` takes the mutex internally!).
     const PAD_MOD_SUPPRESSIONS: &[(u32, &str)] = &[
         (crate::gamepad::BTN_LB, "INPUT_OPEN_WHEEL_MENU"),
+        (crate::gamepad::BTN_LB, "INPUT_SELECT_WEAPON"),
         (crate::gamepad::BTN_RB, "INPUT_COVER"),
         (crate::gamepad::BTN_LT, "INPUT_AIM"),
         (crate::gamepad::BTN_RT, "INPUT_ATTACK"),
@@ -5042,7 +5118,7 @@ pub fn set_native_objective_text(text: &str, duration_ms: u32) -> bool {
     if !is_valid_ptr(aux_ptr) {
         return false;
     }
-    let Ok(ctext) = std::ffi::CString::new(text.replace('\0', "")) else {
+    let Ok(ctext) = std::ffi::CString::new(bbc_mods::lang::tr(text).replace('\0', "")) else {
         return false;
     };
     let clamped_ms = duration_ms.clamp(3_000, 120_000);
@@ -5727,6 +5803,147 @@ pub unsafe fn spawn_ptfx_at_coord_locked(
     true
 }
 
+/// Spawns a native non-looped PTFX effect with RGB tint and alpha overrides at exact world
+/// coordinates (`0x03C2_1790` + `0x03C2_3480` + `0x03C2_3490` + `0x03C2_22E0`).
+/// `rot_rad` is in **radians** (verified in `0x1429849E0`: `Mat34V::FromEulersXYZ(rx, ry, rz)`).
+/// Must run on the script thread under `RVA_NATIVES_LOCK`.
+pub unsafe fn spawn_ptfx_tinted_at_coord_locked(
+    asset_hash: u32,
+    effect_hash: u32,
+    pos: Vec3,
+    rot_rad: Vec3,
+    scale: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) -> bool {
+    let b = base();
+    if b == 0
+        || asset_hash == 0
+        || effect_hash == 0
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !pos.z.is_finite()
+        || !rot_rad.x.is_finite()
+        || !rot_rad.y.is_finite()
+        || !rot_rad.z.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !unsafe { has_current_script_handler_locked() }
+    {
+        return false;
+    }
+    #[repr(C, align(16))]
+    struct Vec4A([f32; 4]);
+    let p4 = Vec4A([pos.x, pos.y, pos.z, 0.0]);
+    let r4 = Vec4A([rot_rad.x, rot_rad.y, rot_rad.z, 0.0]);
+    let use_asset: unsafe extern "win64" fn(u32) =
+        unsafe { std::mem::transmute(b + RVA_USE_PTFX_ASSET) };
+    let set_col: unsafe extern "win64" fn(f32, f32, f32) =
+        unsafe { std::mem::transmute(b + RVA_SET_PTFX_NL_COLOUR) };
+    let set_alpha: unsafe extern "win64" fn(f32) =
+        unsafe { std::mem::transmute(b + RVA_SET_PTFX_NL_ALPHA) };
+    let start_fx: unsafe extern "win64" fn(u32, *const [f32; 4], *const [f32; 4], f32, u8, u8, u8, u32) =
+        unsafe { std::mem::transmute(b + RVA_START_PTFX_NL_COORD) };
+    unsafe {
+        use_asset(asset_hash);
+        set_col(rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0));
+        set_alpha(alpha.clamp(0.0, 1.0));
+        start_fx(effect_hash, &p4.0, &r4.0, scale, 0, 0, 0, 0);
+    }
+    true
+}
+
+/// Starts a native looped PTFX effect at exact world coordinates (`0x03C2_1790` + `0x03C2_30B0`)
+/// and applies initial RGB tint (`0x03C2_1A40`) and alpha (`0x03C2_1A70`).
+/// Returns the script PTFX handle (`> 0`) on success, or `0` on failure.
+/// Must run on the script thread under `RVA_NATIVES_LOCK`.
+pub unsafe fn start_ptfx_looped_at_coord_locked(
+    asset_hash: u32,
+    effect_hash: u32,
+    pos: Vec3,
+    rot_rad: Vec3,
+    scale: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) -> i32 {
+    let b = base();
+    if b == 0
+        || asset_hash == 0
+        || effect_hash == 0
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !pos.z.is_finite()
+        || !rot_rad.x.is_finite()
+        || !rot_rad.y.is_finite()
+        || !rot_rad.z.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !unsafe { has_current_script_handler_locked() }
+    {
+        return 0;
+    }
+    #[repr(C, align(16))]
+    struct Vec4A([f32; 4]);
+    let p4 = Vec4A([pos.x, pos.y, pos.z, 0.0]);
+    let r4 = Vec4A([rot_rad.x, rot_rad.y, rot_rad.z, 0.0]);
+    let use_asset: unsafe extern "win64" fn(u32) =
+        unsafe { std::mem::transmute(b + RVA_USE_PTFX_ASSET) };
+    let start_looped: unsafe extern "win64" fn(u32, *const [f32; 4], *const [f32; 4], f32, u8, u8, u8, u32) -> i32 =
+        unsafe { std::mem::transmute(b + RVA_START_PTFX_LOOPED_COORD) };
+    let set_col: unsafe extern "win64" fn(i32, f32, f32, f32) =
+        unsafe { std::mem::transmute(b + RVA_SET_PTFX_LOOPED_COLOUR) };
+    let set_alpha: unsafe extern "win64" fn(i32, f32) =
+        unsafe { std::mem::transmute(b + RVA_SET_PTFX_LOOPED_ALPHA) };
+    let handle = unsafe {
+        use_asset(asset_hash);
+        start_looped(effect_hash, &p4.0, &r4.0, scale, 0, 0, 0, 0)
+    };
+    if handle > 0 {
+        unsafe {
+            set_col(handle, rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0));
+            set_alpha(handle, alpha.clamp(0.0, 1.0));
+        }
+    }
+    handle
+}
+
+/// Updates world position & radian rotation of a live looped PTFX handle (`0x03C2_19A0`).
+/// Must run on the script thread under `RVA_NATIVES_LOCK`.
+pub unsafe fn update_ptfx_looped_offsets_locked(handle: i32, pos: Vec3, rot_rad: Vec3) {
+    let b = base();
+    if b == 0
+        || handle <= 0
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !pos.z.is_finite()
+        || !rot_rad.x.is_finite()
+        || !rot_rad.y.is_finite()
+        || !rot_rad.z.is_finite()
+        || !unsafe { has_current_script_handler_locked() }
+    {
+        return;
+    }
+    #[repr(C, align(16))]
+    struct Vec4A([f32; 4]);
+    let p4 = Vec4A([pos.x, pos.y, pos.z, 0.0]);
+    let r4 = Vec4A([rot_rad.x, rot_rad.y, rot_rad.z, 0.0]);
+    let set_off: unsafe extern "win64" fn(i32, *const [f32; 4], *const [f32; 4]) =
+        unsafe { std::mem::transmute(b + RVA_SET_PTFX_LOOPED_OFFSETS) };
+    unsafe { set_off(handle, &p4.0, &r4.0) };
+}
+
+/// Cleanly stops and frees a native looped PTFX handle (`0x03C2_2590`).
+/// Must run on the script thread under `RVA_NATIVES_LOCK`.
+pub unsafe fn stop_ptfx_looped_locked(handle: i32) {
+    let b = base();
+    if b == 0 || handle <= 0 || !unsafe { has_current_script_handler_locked() } {
+        return;
+    }
+    let stop_fn: unsafe extern "win64" fn(i32) =
+        unsafe { std::mem::transmute(b + RVA_STOP_PTFX_LOOPED) };
+    unsafe { stop_fn(handle) };
+}
+
 // ============================================================================
 // Native Club Shift Staff Clearing, Scenario Blocking & Trespass Authorization
 // ============================================================================
@@ -6076,6 +6293,296 @@ pub fn set_pad_shake(pad_idx: i32, duration_ms: i32, intensity: i32) {
     let f: unsafe extern "win64" fn(i32, i32, i32) =
         unsafe { std::mem::transmute(b + RVA_SET_PAD_SHAKE) };
     unsafe { f(pad_idx, duration_ms.clamp(10, 500), intensity.clamp(0, 255)) };
+}
+
+// =================================================================================================
+// Adrenaline syringe ("Overpowered") boost inners + Focus/stamina helpers (verified build 1.0.2.1)
+// =================================================================================================
+//
+// IMPORTANT: The RVAs published on gta6.gg are `scrNativeCallContext*` script native wrappers
+// that lock `RVA_NATIVES_LOCK` and dereference `[rcx]` as the script arg array — calling them
+// directly with an `EntityRef16` crashes. Call the direct inner C++ functions below with
+// `CPed*` directly (no `scrNativeCallContext`, no `RVA_NATIVES_LOCK` re-entry).
+//
+// The in-game Adrenaline syringe is item `0x11B52F05` (`consumable_pocket_bullshark_001`).
+// Using it does **not** activate Focus slow-motion. The consumable script turns on three
+// PLAYER boost natives (each called twice from one script — enable, then disable):
+//   `_SET_PLAYER_HEALTH_BOOST_ACTIVE`           hash `0xB47AFE1F79A7F3AB` wrapper `0x04507F50`
+//   `_SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE`  hash `0x21568C7116B0B85B` wrapper `0x045082A0`
+//   `_SET_PLAYER_STAMINA_BOOST_ACTIVE`          hash `0x5C7300FDB87C96D6` wrapper `0x04508430`
+// Those fill health/stamina/Focus, gold the bars, show Overpowered, and slow drain.
+
+/// Inner `PLAYER::_SET_PLAYER_HEALTH_BOOST_ACTIVE(ped: CPed*, active: bool, hud: bool)`
+/// (`0x0451_0A60`, wrapped by `0xB47AFE1F79A7F3AB` @ `0x0450_7F50`).
+/// Sets health attribute `0xA`, fills health to max when enabling, HUD meter `0`.
+const RVA_HEALTH_BOOST_ACTIVE: usize = 0x0451_0A60;
+const ENTRY_HEALTH_BOOST_ACTIVE: &[u8] =
+    &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48];
+static HEALTH_BOOST_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `PLAYER::_SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE(ped: CPed*, active: bool, hud: bool)`
+/// (`0x0451_03C0`, wrapped by `0x21568C7116B0B85B` @ `0x0450_82A0`).
+/// Overpowers Focus (attribute `0xC`) and HUD meters `2`/`3` without activating Focus slow-mo.
+const RVA_SA_BOOST_ACTIVE: usize = 0x0451_03C0;
+const ENTRY_SA_BOOST_ACTIVE: &[u8] =
+    &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+static SA_BOOST_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `PLAYER::_SET_PLAYER_STAMINA_BOOST_ACTIVE(ped: CPed*, active: bool, hud: bool)`
+/// (`0x0451_0230`, wrapped by `0x5C7300FDB87C96D6` @ `0x0450_8430`).
+/// Overpowers stamina (attribute `0xB`) and HUD meter `1`.
+const RVA_STAMINA_BOOST_ACTIVE: usize = 0x0451_0230;
+const ENTRY_STAMINA_BOOST_ACTIVE: &[u8] =
+    &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC];
+static STAMINA_BOOST_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `GRAPHICS::_PLAY_ANIMPOSTFX_STACKHASH(stackHash: u32)`
+/// (`0x05DA_ABF0`, wrapped by `0x4750A74C6472A2B3` @ `0x03C0_FC80`).
+/// Starts the named postfx stack on script layer `0x14` at strength `1.0`.
+const RVA_PLAY_ANIMPOSTFX_STACKHASH: usize = 0x05DA_ABF0;
+const ENTRY_PLAY_ANIMPOSTFX_STACKHASH: &[u8] =
+    &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x10, 0x1D, 0xDC, 0xC2];
+static PLAY_ANIMPOSTFX_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `GRAPHICS::_STOP_ANIMPOSTFX_STACKHASH(stackHash: u32)`
+/// (`0x03C2_27E0`, wrapped by `0x0A91EC79125A3413` @ `0x03C1_7370`).
+/// Stops the named postfx stack on script layer `0x14`.
+const RVA_STOP_ANIMPOSTFX_STACKHASH: usize = 0x03C2_27E0;
+const ENTRY_STOP_ANIMPOSTFX_STACKHASH: &[u8] =
+    &[0xBA, 0x14, 0x00, 0x00, 0x00, 0xE9, 0x36, 0xA0, 0xF0, 0xFC];
+static STOP_ANIMPOSTFX_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `joaat32("Player_HealthAdrenalinShot")` — inject flash (`tc_mods_apfx.xml`).
+pub const HASH_PLAYER_HEALTH_ADRENALIN_SHOT: u32 = 0xFD83_8EA1;
+/// `joaat32("Player_Adrenaline")` — sustained warm syringe tint (`tc_mods_apfx.xml`).
+pub const HASH_PLAYER_ADRENALINE: u32 = 0x7D3D_97DA;
+
+/// Inner `VI_CHARGE_SPECIAL_ABILITY(ped: CPed*, slot: i32, amount: f32, p3: u8, p4: u8)`
+/// (`0x05AB_51B0`, wrapped by script native `0x8C63A2329E25363C` @ `0x044F_CBF0`).
+/// `amount` is normalized `0.0..=1.0` (verified clamp constant `0x145FC6ED8 = 1.0f`).
+const RVA_VI_CHARGE_SPECIAL_ABILITY: usize = 0x05AB_51B0;
+const ENTRY_VI_CHARGE_SPECIAL_ABILITY: &[u8] =
+    &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29];
+static CHARGE_ABILITY_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `PLAYER::_SPECIAL_ABILITY_SET_ACTIVATE(ped: CPed*, slot: i32)`
+/// (`0x0450_F6E0`, wrapped by script native `0xD4EA5753445EBFF9` @ `0x0450_91D0`).
+/// Activates the special ability slot (`0` = Focus) until its meter drains at vanilla rate.
+const RVA_SPECIAL_ABILITY_ACTIVATE: usize = 0x0450_F6E0;
+const ENTRY_SPECIAL_ABILITY_ACTIVATE: &[u8] =
+    &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0xE8, 0x84, 0x8C];
+static ABILITY_ACTIVATE_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `PED::_RESTORE_PED_STAMINA(ped: CPed*, stamina: f32)`
+/// (`0x05B7_EF60`, wrapped by script native `0x76405DE098A97F2F` @ `0x04BD_54C0`).
+/// `stamina` is `0.0..=100.0` (verified clamp constant `0x146159C58 = 100.0f`).
+const RVA_RESTORE_PED_STAMINA: usize = 0x05B7_EF60;
+const ENTRY_RESTORE_PED_STAMINA: &[u8] =
+    &[0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20];
+static RESTORE_STAMINA_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inner `PLAYER::_IS_SPECIAL_ABILITY_ACTIVE(ped: CPed*, slot: i32) -> bool`
+/// (`0x05E5_3D10`, wrapped by script native `0x82569A0F4E9DDC34` @ `0x0450_38E0`).
+const RVA_IS_SPECIAL_ABILITY_ACTIVE: usize = 0x05E5_3D10;
+const ENTRY_IS_SPECIAL_ABILITY_ACTIVE: &[u8] =
+    &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0xE8, 0x24, 0xC0];
+static IS_ABILITY_ACTIVE_VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Shared prologue-gated native call: verifies the 10-byte `ENTRY` at `rva` once, then calls
+/// it. Returns `false` when the running build does not match (never calls blind).
+fn call_verified_native(
+    rva: usize,
+    entry: &[u8],
+    verified: &std::sync::atomic::AtomicU8,
+    call: impl FnOnce(usize),
+) -> bool {
+    let b = base();
+    if b == 0 {
+        return false;
+    }
+    let state = verified.load(Ordering::Acquire);
+    let ok = if state != 0 {
+        state == 2
+    } else {
+        let matched = unsafe {
+            let ptr = (b + rva) as *const u8;
+            is_valid_ptr(ptr as usize) && std::slice::from_raw_parts(ptr, entry.len()) == entry
+        };
+        verified.store(if matched { 2 } else { 1 }, Ordering::Release);
+        matched
+    };
+    if !ok {
+        return false;
+    }
+    call(b + rva);
+    true
+}
+
+fn call_boost_inner(
+    rva: usize,
+    entry: &[u8],
+    verified: &std::sync::atomic::AtomicU8,
+    ped: usize,
+    active: bool,
+    hud: bool,
+) -> bool {
+    if !is_ped_live(ped) {
+        return false;
+    }
+    call_verified_native(rva, entry, verified, |addr| {
+        let f: unsafe extern "win64" fn(usize, u8, u8) = unsafe { std::mem::transmute(addr) };
+        unsafe { f(ped, u8::from(active), u8::from(hud)) };
+    })
+}
+
+/// Enables or disables the syringe health Overpowered boost on a live `CPed*`.
+pub fn set_player_health_boost_active(ped: usize, active: bool, hud: bool) -> bool {
+    call_boost_inner(
+        RVA_HEALTH_BOOST_ACTIVE,
+        ENTRY_HEALTH_BOOST_ACTIVE,
+        &HEALTH_BOOST_VERIFIED,
+        ped,
+        active,
+        hud,
+    )
+}
+
+/// Enables or disables the syringe Focus Overpowered boost (fills Focus, does not activate it).
+pub fn set_player_special_ability_boost_active(ped: usize, active: bool, hud: bool) -> bool {
+    call_boost_inner(
+        RVA_SA_BOOST_ACTIVE,
+        ENTRY_SA_BOOST_ACTIVE,
+        &SA_BOOST_VERIFIED,
+        ped,
+        active,
+        hud,
+    )
+}
+
+/// Enables or disables the syringe stamina Overpowered boost on a live `CPed*`.
+pub fn set_player_stamina_boost_active(ped: usize, active: bool, hud: bool) -> bool {
+    call_boost_inner(
+        RVA_STAMINA_BOOST_ACTIVE,
+        ENTRY_STAMINA_BOOST_ACTIVE,
+        &STAMINA_BOOST_VERIFIED,
+        ped,
+        active,
+        hud,
+    )
+}
+
+/// Plays a verified AnimPostFX stack by JOAAT32 hash. No `CPed*` required.
+pub fn play_animpostfx_stackhash(stack_hash: u32) -> bool {
+    if stack_hash == 0 || base() == 0 {
+        return false;
+    }
+    call_verified_native(
+        RVA_PLAY_ANIMPOSTFX_STACKHASH,
+        ENTRY_PLAY_ANIMPOSTFX_STACKHASH,
+        &PLAY_ANIMPOSTFX_VERIFIED,
+        |addr| {
+            let f: unsafe extern "win64" fn(u32) = unsafe { std::mem::transmute(addr) };
+            unsafe { f(stack_hash) };
+        },
+    )
+}
+
+/// Stops a verified AnimPostFX stack by JOAAT32 hash.
+pub fn stop_animpostfx_stackhash(stack_hash: u32) -> bool {
+    if stack_hash == 0 || base() == 0 {
+        return false;
+    }
+    call_verified_native(
+        RVA_STOP_ANIMPOSTFX_STACKHASH,
+        ENTRY_STOP_ANIMPOSTFX_STACKHASH,
+        &STOP_ANIMPOSTFX_VERIFIED,
+        |addr| {
+            let f: unsafe extern "win64" fn(u32) = unsafe { std::mem::transmute(addr) };
+            unsafe { f(stack_hash) };
+        },
+    )
+}
+
+/// Plays the syringe inject flash plus the sustained warm `Player_Adrenaline` tint.
+pub fn play_adrenaline_syringe_visuals() -> bool {
+    let shot = play_animpostfx_stackhash(HASH_PLAYER_HEALTH_ADRENALIN_SHOT);
+    let hold = play_animpostfx_stackhash(HASH_PLAYER_ADRENALINE);
+    shot || hold
+}
+
+/// Stops the syringe inject flash and warm tint.
+pub fn stop_adrenaline_syringe_visuals() -> bool {
+    let shot = stop_animpostfx_stackhash(HASH_PLAYER_HEALTH_ADRENALIN_SHOT);
+    let hold = stop_animpostfx_stackhash(HASH_PLAYER_ADRENALINE);
+    shot || hold
+}
+
+/// Applies or clears the three syringe Overpowered boosts together.
+/// Returns `true` only when all three inner functions pass prologue verification and run.
+pub fn set_adrenaline_syringe_boosts(ped: usize, active: bool) -> bool {
+    let health = set_player_health_boost_active(ped, active, true);
+    let stamina = set_player_stamina_boost_active(ped, active, true);
+    let focus = set_player_special_ability_boost_active(ped, active, true);
+    health && stamina && focus
+}
+
+/// Charges the player's special-ability meter (`slot 0` = Focus) by normalized `amount`
+/// (`0.0..=1.0`, e.g. `0.60` for 60%). Takes a live `CPed*` directly.
+pub fn charge_special_ability(ped: usize, slot: i32, amount: f32) -> bool {
+    if !is_ped_live(ped) || !(0..=1).contains(&slot) {
+        return false;
+    }
+    call_verified_native(RVA_VI_CHARGE_SPECIAL_ABILITY, ENTRY_VI_CHARGE_SPECIAL_ABILITY, &CHARGE_ABILITY_VERIFIED, |addr| {
+        let f: unsafe extern "win64" fn(usize, i32, f32, u8, u8) =
+            unsafe { std::mem::transmute(addr) };
+        unsafe { f(ped, slot, amount.clamp(0.0, 1.0), 1, 0) };
+    })
+}
+
+/// Activates the player's special ability (`slot 0` = Focus, native adrenaline rush).
+/// Takes a live `CPed*` directly.
+pub fn activate_special_ability(ped: usize, slot: i32) -> bool {
+    if !is_ped_live(ped) || !(0..=1).contains(&slot) {
+        return false;
+    }
+    call_verified_native(RVA_SPECIAL_ABILITY_ACTIVATE, ENTRY_SPECIAL_ABILITY_ACTIVATE, &ABILITY_ACTIVATE_VERIFIED, |addr| {
+        let f: unsafe extern "win64" fn(usize, i32) =
+            unsafe { std::mem::transmute(addr) };
+        unsafe { f(ped, slot) };
+    })
+}
+
+/// Restores the ped's stamina to `stamina` percent (`0.0..=100.0`, conservative adrenaline
+/// fallback). Takes a live `CPed*` directly.
+pub fn restore_ped_stamina(ped: usize, stamina: f32) -> bool {
+    if !is_ped_live(ped) {
+        return false;
+    }
+    call_verified_native(RVA_RESTORE_PED_STAMINA, ENTRY_RESTORE_PED_STAMINA, &RESTORE_STAMINA_VERIFIED, |addr| {
+        let f: unsafe extern "win64" fn(usize, f32) =
+            unsafe { std::mem::transmute(addr) };
+        unsafe { f(ped, stamina.clamp(0.0, 100.0)) };
+    })
+}
+
+/// Checks whether the player's special ability (`slot 0` = Focus) is currently active.
+/// Returns `None` if the prologue does not match or `ped` is not live.
+pub fn is_special_ability_active(ped: usize, slot: i32) -> Option<bool> {
+    if !is_ped_live(ped) || !(0..=1).contains(&slot) {
+        return None;
+    }
+    let mut active = false;
+    let ok = call_verified_native(
+        RVA_IS_SPECIAL_ABILITY_ACTIVE,
+        ENTRY_IS_SPECIAL_ABILITY_ACTIVE,
+        &IS_ABILITY_ACTIVE_VERIFIED,
+        |addr| {
+            let f: unsafe extern "win64" fn(usize, i32) -> u8 =
+                unsafe { std::mem::transmute(addr) };
+            active = unsafe { f(ped, slot) } != 0;
+        },
+    );
+    ok.then_some(active)
 }
 
 #[cfg(test)]

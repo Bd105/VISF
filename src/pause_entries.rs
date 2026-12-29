@@ -20,6 +20,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 use crate::switches;
 
+// the Xbox title build 1.0.2.1 `mainCRTStartup` signature (verified before accepting chained host hooks).
+const TITLE_ENTRY_RVA: usize = 0x056A_1EC8;
+const TITLE_ENTRY_BYTES: [u8; 14] = [
+    0x48, 0x83, 0xEC, 0x28,
+    0xE8, 0x0B, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0xC4, 0x28,
+    0xE9,
+];
+
 // `the text lookup` (labels of our entries). First 12 bytes, 0 RIP-relative.
 const RVA_TEXT_LOOKUP: usize = 0x0375_D280;
 const PROLOGUE_TEXT_LOOKUP: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x31, 0xC9, 0x31, 0xF6];
@@ -63,15 +72,23 @@ const VT_BUTTON_ACTION_BEH: usize = 0x061B_ED90;
 const PAUSE_LANDING_PAGE_KEY: u32 = 0xEC21_20BE;
 const SIDEBAR_STACK_PANEL_ID: u32 = 0x2482_E34C;
 const HASH_SETTINGS_LABEL: u32 = 0x2226_FB22;
+/// LarpCity v1.4+ native `"Settings PC"` pause-menu entry (`LARP_PAUSE_SETTINGS`).
+const HASH_LARP_SETTINGS_LABEL: u32 = 0x5386_0577;
 const APP_HASH_SETTINGS_MENU: u32 = 0x7241_7E17;
 
 // Our label (served by `the text lookup` hook) and our launch id (stamped into the clone's own
-// launch data; never a real app's id).
-const HASH_MODS: u32 = 0xBEBE_0007;
-const APP_MODS: u32 = 0xBEBE_00A2;
+// launch data; never a real app's id). Uses `0xBEBD_xxxx` so it never collides with hosts that
+// use `0xBEBE_xxxx` for native PC Settings tabs.
+const HASH_MODS: u32 = 0xBEBD_0007;
+const APP_MODS: u32 = 0xBEBD_00A2;
+const HASH_ESSENTIALS: u32 = 0xBEBD_000A;
+const APP_ESSENTIALS: u32 = 0xBEBD_00A3;
+/// Focus code for the Essential Settings sidebar button. 1 is Mod Settings, 2 is stock Settings,
+/// 3 is another stock button, and 4+ are BBCVIHook script entries.
+const FOCUS_ESSENTIALS: u32 = 9;
 
 /// The entries, top to bottom, directly below Settings: (label, launch id).
-const ENTRIES: [(u32, u32); 1] = [(HASH_MODS, APP_MODS)];
+const ENTRIES: [(u32, u32); 2] = [(HASH_MODS, APP_MODS), (HASH_ESSENTIALS, APP_ESSENTIALS)];
 
 /// Frames to keep trying per landing entry while the view is still being built.
 const INJECT_MAX_TRIES: u32 = 240;
@@ -85,7 +102,7 @@ static ORIG_LAUNCH_NODE_EXEC: AtomicUsize = AtomicUsize::new(0);
 /// Behaviour objects of our entry's subtree (and of stock Settings, for the log), collected right
 /// after the entry is inserted; only compared, never dereferenced by the press hook.
 const MAX_BEHS: usize = 48;
-static ENTRY_BEHS: [[AtomicUsize; MAX_BEHS]; 1] = [const { [const { AtomicUsize::new(0) }; MAX_BEHS] }; 1];
+static ENTRY_BEHS: [[AtomicUsize; MAX_BEHS]; 2] = [const { [const { AtomicUsize::new(0) }; MAX_BEHS] }; 2];
 static SETTINGS_BEHS: [AtomicUsize; MAX_BEHS] = [const { AtomicUsize::new(0) }; MAX_BEHS];
 /// The button whose focus flag was last seen set while the landing page was up (0 none, 1 Mod
 /// Settings, 2 stock Settings, 3 another button) and when (ms since start).
@@ -93,11 +110,12 @@ static LAST_FOCUS: AtomicU32 = AtomicU32::new(0);
 /// The sidebar's focus group behaviour and the buttons (Mod Settings, then stock Settings), saved
 /// at injection, read once when the landing page leaves (before the title tears it down).
 static FOCUS_GROUP: AtomicUsize = AtomicUsize::new(0);
-static BUTTONS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static BUTTONS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// The registry keys (`[w+0x80]`, `[w+0x84]`) of every widget in each button's subtree (Mod
 /// Settings, stock Settings), taken at injection: plain numbers, so the launch-time comparison
 /// never walks widgets that may be gone.
-static KEYS: std::sync::Mutex<[Vec<(u32, u32)>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+static KEYS: std::sync::Mutex<[Vec<(u32, u32)>; 3]> =
+    std::sync::Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 /// Page-host calls logged (to learn the landing page's lifecycle), a few per run.
 static HOST_LOGS: AtomicU32 = AtomicU32::new(0);
 static LAST_FOCUS_MS: AtomicU64 = AtomicU64::new(0);
@@ -727,10 +745,13 @@ unsafe fn focused_button(base: usize) -> (u32, String) {
     unsafe { path_key(path, count, &mut key) };
     let key = (key[0], key[1]);
     let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    for (k, code) in [(0usize, 1u32), (1, 2)] {
+    for (k, code) in [(0usize, 1u32), (1, 2), (2, FOCUS_ESSENTIALS)] {
         if keys[k].contains(&key) {
             return (code, format!("path [{}] key {:#x}/{:#x}", ids.join(" "), key.0, key.1));
         }
+    }
+    if let Some(code)=sidebar_rows().lock().ok().and_then(|r|r.lookup(key)) {
+        return (code,format!("script entry {code}"));
     }
     (3, format!("path [{}] key {:#x}/{:#x} (mods {:?}, settings {:?})", ids.join(" "), key.0, key.1, keys[0], keys[1]))
 }
@@ -750,6 +771,7 @@ fn clear_behaviours() {
 
 /// One injection attempt on the live landing view. Returns true when done (inserted, already
 /// present, or given up for good), false to try again next frame.
+include!("pause_ui.rs");
 unsafe fn inject_entries(base: usize) -> bool {
     let view = unsafe { lookup_live_pause_view(base) };
     if view.is_null() {
@@ -764,6 +786,7 @@ unsafe fn inject_entries(base: usize) -> bool {
     };
     let mut settings: Option<(u32, *mut c_void, *mut c_void)> = None;
     let mut present = [std::ptr::null_mut::<c_void>(); ENTRIES.len()];
+    let mut script_present = [std::ptr::null_mut::<c_void>(); SCRIPT_COUNT];
     for i in 0..count as usize {
         let child = unsafe { *children.add(i) };
         if child.is_null() || unsafe { *(child as *const usize) } != base + VT_SIDEBAR_BUTTON {
@@ -774,6 +797,9 @@ unsafe fn inject_entries(base: usize) -> bool {
             continue;
         }
         let label = unsafe { *((text as usize + 0x198) as *const u32) };
+        if let Some(slot)=script_present.get_mut(label.wrapping_sub(sidebar::LABEL) as usize) {
+            *slot=child;
+        }
         if label == HASH_SETTINGS_LABEL {
             settings = Some((i as u32, child, text));
         }
@@ -796,11 +822,28 @@ unsafe fn inject_entries(base: usize) -> bool {
     unsafe { collect_behaviours(base, settings_btn, 0, &mut settings_behs) };
     store_behaviours(&SETTINGS_BEHS, &settings_behs);
     BUTTONS[0].store(0, Ordering::Release);
+    BUTTONS[2].store(0, Ordering::Release);
     let mut slot = settings_idx + 1;
+    // If LarpCity v1.4+ inserted its native "Settings PC" entry directly below stock Settings,
+    // place "Mod Settings" cleanly right after "Settings PC" (`Settings` -> `Settings PC` -> `Mod Settings`).
+    if (slot as usize) < (count as usize) {
+        let next_child = unsafe { *children.add(slot as usize) };
+        if !next_child.is_null() && unsafe { *(next_child as *const usize) } == base + VT_SIDEBAR_BUTTON {
+            let next_text = unsafe { find_button_uitext(base, next_child, 0) };
+            if !next_text.is_null()
+                && unsafe { *((next_text as usize + 0x198) as *const u32) } == HASH_LARP_SETTINGS_LABEL
+            {
+                slot += 1;
+            }
+        }
+    }
     let mut added = 0u32;
-    let mut counts = [0usize; 1];
+    let mut counts = [0usize; 2];
     for (k, (hash, app)) in ENTRIES.iter().enumerate() {
-        if *app == APP_MODS && switches::groups().is_empty() {
+        if *app == APP_MODS && switches::mod_tabs().is_empty() {
+            continue;
+        }
+        if *app == APP_ESSENTIALS && switches::essential_tabs().is_empty() {
             continue;
         }
         let button = if !present[k].is_null() {
@@ -816,7 +859,8 @@ unsafe fn inject_entries(base: usize) -> bool {
             added += 1;
             b
         };
-        BUTTONS[k].store(button as usize, Ordering::Release);
+        let button_slot = if k == 0 { 0 } else { 2 };
+        BUTTONS[button_slot].store(button as usize, Ordering::Release);
         let mut behs = Vec::new();
         unsafe { collect_behaviours(base, button, 0, &mut behs) };
         // A behaviour shared with stock Settings would route Settings' presses to us: drop it.
@@ -825,6 +869,7 @@ unsafe fn inject_entries(base: usize) -> bool {
         store_behaviours(&ENTRY_BEHS[k], &behs);
         slot += 1;
     }
+    added+=unsafe {insert_script_buttons(base,stack_panel,settings_btn,settings_text,script_present,slot)};
     LAST_FOCUS.store(0, Ordering::Release);
     {
         let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -838,7 +883,7 @@ unsafe fn inject_entries(base: usize) -> bool {
     }
     let key_counts = {
         let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
-        (keys[0].len(), keys[1].len())
+        (keys[0].len(), keys[1].len(), keys[2].len())
     };
     {
         let mut classes = Vec::new();
@@ -854,7 +899,7 @@ unsafe fn inject_entries(base: usize) -> bool {
         keys = ?key_counts,
         settings_behaviours = settings_behs.len(),
         mod_entry_behaviours = counts[0],
-        "pause_menu: Mod Settings entry ready below Settings"
+        "pause_menu: Mod Settings and Essential Settings entries ready below Settings"
     );
     true
 }
@@ -865,7 +910,7 @@ static LABELS: std::sync::Mutex<Vec<(u32, &'static std::ffi::CStr)>> = std::sync
 
 /// Dynamic UTF-8 texts (e.g. live radio station / song / artist names), stored in a fixed static ring buffer so
 /// pointers handed to the game's UI stay valid across many updates with zero heap leaks or use-after-free.
-const DYN_RING_SLOTS: usize = 64;
+const DYN_RING_SLOTS: usize = 512;
 const DYN_BUF_LEN: usize = 256;
 
 struct DynRing {
@@ -892,6 +937,8 @@ fn dyn_labels() -> &'static std::sync::Mutex<DynRing> {
 /// Serves a dynamic runtime UTF-8 string for `hash` (`None` removes the override). Truncates safely at UTF-8 char
 /// boundaries to fit the 255-byte slot and strips interior NUL bytes.
 pub fn set_dynamic_label(hash: u32, text: Option<&str>) {
+    let translated = text.map(crate::lang::tr);
+    let text = translated.as_deref();
     let mut d = dyn_labels().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = text {
         let cleaned: String = s.chars().filter(|&c| c != '\0').collect();
@@ -914,7 +961,7 @@ pub fn set_dynamic_label(hash: u32, text: Option<&str>) {
         buf[..bytes.len()].copy_from_slice(bytes);
         buf[bytes.len()] = 0;
         let ptr = buf.as_ptr() as *const c_char;
-        d.entries.retain(|(h, _)| *h != hash);
+        d.entries.retain(|(h, p)| *h != hash && *p != ptr);
         d.entries.push((hash, ptr));
     } else {
         d.entries.retain(|(h, _)| *h != hash);
@@ -941,10 +988,13 @@ unsafe extern "system" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u3
     if let Ok(l) = LABELS.try_lock()
         && let Some((_, t)) = l.iter().find(|(h, _)| *h == hash)
     {
-        return t.as_ptr();
+        return crate::lang::static_label(t).as_ptr();
     }
     if hash == HASH_MODS {
-        return c"Mod Settings".as_ptr();
+        return if crate::lang::is_zh() { c"模组设置".as_ptr() } else { c"Mod Settings".as_ptr() };
+    }
+    if hash == HASH_ESSENTIALS {
+        return c"Essential Settings".as_ptr();
     }
     if let Some(text) = crate::native_screen::text_for(hash) {
         return text;
@@ -959,6 +1009,7 @@ unsafe extern "system" fn hook_page_enter(host: *mut c_void, a1: usize, a2: usiz
     type Orig = unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> usize;
     let orig: Orig = unsafe { std::mem::transmute(ORIG_PAGE_HOST_ENTER.load(Ordering::Acquire)) };
     let ret = unsafe { orig(host, a1, a2, a3) };
+    crate::native_screen::tick_text_input();
     let base = IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 || host.is_null() {
         return ret;
@@ -1002,7 +1053,7 @@ unsafe extern "system" fn hook_page_exit(host: *mut c_void, a1: usize, a2: usize
             LAST_FOCUS.store(focus, Ordering::Release);
             LAST_FOCUS_MS.store(now_ms().max(1), Ordering::Release);
             tracing::info!(
-                focus = ["none", "Mod Settings", "stock Settings", "another button"][focus as usize],
+                focus = ["none", "Mod Settings", "stock Settings", "another button"].get(focus as usize).copied().unwrap_or("script entry"),
                 detail = %detail,
                 "pause_menu: landing page leaves"
             );
@@ -1073,24 +1124,107 @@ unsafe extern "system" fn hook_launch_node_exec(node: *mut c_void, a1: usize, a2
             let last = LAST_FOCUS.load(Ordering::Acquire);
             let fresh = now_ms().saturating_sub(LAST_FOCUS_MS.load(Ordering::Acquire)) <= 2_000;
             let decided = match now_focus {
-                1..=2 => now_focus,
+                1..=2 | 4.. => now_focus,
                 _ if fresh => last,
                 _ => 0,
             };
+            if decided>=4 && (now_focus==decided || !landing) &&
+                sidebar_rows().lock().is_ok_and(|mut rows|rows.click(decided)) {
+                LAST_FOCUS.store(0,Ordering::Release);
+                tracing::info!("BBCVIHook native pause route {} selected",decided);
+                return 1;
+            }
             let pick_mods = decided == 1;
+            let pick_essential = decided == FOCUS_ESSENTIALS;
             if LAUNCH_TRACES.load(Ordering::Acquire) <= 10 {
-                tracing::info!(now_focus, detail = %detail, last_focus = last, fresh, pick_mods, "pause_menu: launch decision");
+                tracing::info!(now_focus, detail = %detail, last_focus = last, fresh, pick_mods, pick_essential, "pause_menu: launch decision");
             }
             if pick_mods {
                 // The title opens its own Settings screen; `native_screen` fills it with Mod Settings.
                 tracing::info!("pause_menu: opening the native Mod Settings screen");
                 crate::native_screen::request(crate::native_screen::SCREEN_MODS);
+            } else if pick_essential {
+                tracing::info!("pause_menu: opening the native Essential Settings screen");
+                crate::native_screen::request(crate::native_screen::SCREEN_TRAINER);
+            } else {
+                // The stock Settings: the title may reuse the screen Mod Settings filled last.
+                tracing::info!(now_focus, last_focus = last, fresh, "pause_menu: opening the stock Settings screen");
+                crate::native_screen::request_stock();
             }
         }
     }
     type Orig = unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> usize;
     let orig: Orig = unsafe { std::mem::transmute(ORIG_LAUNCH_NODE_EXEC.load(Ordering::Acquire)) };
     unsafe { orig(node, a1, a2, a3) }
+}
+
+fn is_committed_exec(addr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualQuery,
+    };
+    const EXEC_MASK: u32 =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    if addr < 0x10000 {
+        return false;
+    }
+    let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+    let got = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            mbi.as_mut_ptr(),
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if got == 0 {
+        return false;
+    }
+    let mbi = unsafe { mbi.assume_init() };
+    let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    mbi.State == MEM_COMMIT && (mbi.Protect & EXEC_MASK) != 0 && region_end >= end
+}
+
+/// Returns `true` if `target` already begins with a verified external detour placed by a host
+/// runner or earlier mod (`E9 rel32` to committed executable code, 14-byte `FF 25 00 00 00 00 <u64>`,
+/// or 12-byte `48 B8 <u64> FF E0`), so `larp_loader::detour` can chain cleanly ahead of it.
+fn has_verified_external_detour(target: usize) -> bool {
+    if !is_committed_exec(target, 5) {
+        return false;
+    }
+    let cur5 = unsafe { std::slice::from_raw_parts(target as *const u8, 5) };
+    if cur5[0] == 0xE9 {
+        let rel = i32::from_le_bytes([cur5[1], cur5[2], cur5[3], cur5[4]]);
+        let dest = (target + 5).wrapping_add_signed(rel as isize);
+        if dest == target || !is_committed_exec(dest, 1) {
+            return false;
+        }
+        if is_committed_exec(dest, 14) {
+            let hdr = unsafe { std::slice::from_raw_parts(dest as *const u8, 14) };
+            if hdr[0..6] == [0xFF, 0x25, 0, 0, 0, 0] {
+                let inner = u64::from_le_bytes(hdr[6..14].try_into().unwrap()) as usize;
+                return inner != dest && is_committed_exec(inner, 1);
+            }
+        }
+        return true;
+    }
+    if cur5[0] == 0xFF && cur5[1] == 0x25 && is_committed_exec(target, 14) {
+        let cur14 = unsafe { std::slice::from_raw_parts(target as *const u8, 14) };
+        if cur14[0..6] == [0xFF, 0x25, 0, 0, 0, 0] {
+            let dest = u64::from_le_bytes(cur14[6..14].try_into().unwrap()) as usize;
+            return dest != target && is_committed_exec(dest, 1);
+        }
+    }
+    if cur5[0] == 0x48 && cur5[1] == 0xB8 && is_committed_exec(target, 12) {
+        let cur12 = unsafe { std::slice::from_raw_parts(target as *const u8, 12) };
+        if cur12[10] == 0xFF && cur12[11] == 0xE0 {
+            let dest = u64::from_le_bytes(cur12[2..10].try_into().unwrap()) as usize;
+            return dest != target && is_committed_exec(dest, 1);
+        }
+    }
+    false
 }
 
 /// Installs the pause-menu entries for the executable mapped at `base` (call once, after the
@@ -1100,67 +1234,106 @@ pub fn install(base: usize) {
     if std::env::var_os("BBC_PAUSE_ENTRIES").is_some_and(|v| v == "0") {
         return;
     }
-    // SAFETY: the executable is mapped at `base`; reading its code bytes.
-    let actual = unsafe { std::slice::from_raw_parts((base + RVA_TEXT_LOOKUP) as *const u8, PROLOGUE_TEXT_LOOKUP.len()) };
-    if actual != PROLOGUE_TEXT_LOOKUP {
-        tracing::warn!("pause entries: text lookup entry bytes differ (unsupported executable); nothing installed");
+    // Verify we are mapped onto supported the Xbox title build 1.0.2.1 before accepting chained host hooks.
+    // SAFETY: `base` is the mapped title image; `TITLE_ENTRY_RVA` is restored before `bbc_mod_init`.
+    let title_entry = unsafe { std::slice::from_raw_parts((base + TITLE_ENTRY_RVA) as *const u8, TITLE_ENTRY_BYTES.len()) };
+    if title_entry != TITLE_ENTRY_BYTES {
+        tracing::warn!("pause entries: title entry bytes differ (unsupported executable); nothing installed");
         return;
     }
+
+    // SAFETY: the executable is mapped at `base`; reading its code bytes.
+    let actual_text = unsafe { std::slice::from_raw_parts((base + RVA_TEXT_LOOKUP) as *const u8, PROLOGUE_TEXT_LOOKUP.len()) };
+    let text_chained = if actual_text == PROLOGUE_TEXT_LOOKUP {
+        false
+    } else if has_verified_external_detour(base + RVA_TEXT_LOOKUP) {
+        true
+    } else {
+        tracing::warn!(
+            bytes = format_args!("{:02x?}", &actual_text[..6]),
+            "pause entries: text lookup entry bytes differ (unsupported executable); nothing installed"
+        );
+        return;
+    };
+
     let slots: [(&str, u32, usize, usize, &AtomicUsize); 3] = [
         ("page enter", SLOT_PAGE_HOST_ENTER, EXP_PAGE_HOST_ENTER, hook_page_enter as *const () as usize, &ORIG_PAGE_HOST_ENTER),
         ("page exit", SLOT_PAGE_HOST_EXIT, EXP_PAGE_HOST_EXIT, hook_page_exit as *const () as usize, &ORIG_PAGE_HOST_EXIT),
         ("app launch", SLOT_LAUNCH_NODE_EXEC, EXP_LAUNCH_NODE_EXEC, hook_launch_node_exec as *const () as usize, &ORIG_LAUNCH_NODE_EXEC),
     ];
-    for (name, slot, expected, _, _) in slots {
+    let mut slot_prevs = [0usize; 3];
+    for (idx, &(name, slot, expected, _, _)) in slots.iter().enumerate() {
         // SAFETY: the slot lies inside the mapped executable.
         let v = unsafe { crate::host::read_slot(base + slot as usize) };
-        if v != base + expected {
-            tracing::warn!("pause entries: {name} slot holds {v:#x}, not the expected function; nothing installed");
+        if v != base + expected && !is_committed_exec(v, 1) {
+            tracing::warn!("pause entries: {name} slot holds non-executable {v:#x}; nothing installed");
             return;
         }
+        slot_prevs[idx] = v;
     }
+
     use crate::native_screen as ns;
     let screen_detours: [(&str, usize, &[u8], usize, &AtomicUsize); 3] = [
         ("settings tabs", ns::RVA_FILL_TABS, ns::PROLOGUE_FILL_TABS, ns::hook_fill_tabs as *const () as usize, &ns::ORIG_FILL_TABS),
         ("settings rows", ns::RVA_FILL_ROWS, ns::PROLOGUE_FILL_ROWS, ns::hook_fill_rows as *const () as usize, &ns::ORIG_FILL_ROWS),
         ("settings update", ns::RVA_SCREEN_UPDATE, ns::PROLOGUE_SCREEN_UPDATE, ns::hook_screen_update as *const () as usize, &ns::ORIG_SCREEN_UPDATE),
     ];
-    for (name, rva, expected, _, _) in screen_detours {
+    let mut screen_chained = [false; 3];
+    for (idx, &(name, rva, expected, _, _)) in screen_detours.iter().enumerate() {
         // SAFETY: the executable is mapped at `base`; reading its code bytes.
         let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
-        if actual != expected {
-            tracing::warn!("pause entries: {name} entry bytes differ; nothing installed");
+        if actual == expected {
+            screen_chained[idx] = false;
+        } else if has_verified_external_detour(base + rva) {
+            screen_chained[idx] = true;
+        } else {
+            tracing::warn!(
+                bytes = format_args!("{:02x?}", &actual[..6.min(actual.len())]),
+                "pause entries: {name} entry bytes differ; nothing installed"
+            );
             return;
         }
     }
+
     // SAFETY: the slot lies inside the mapped executable.
-    let exit_slot = unsafe { crate::host::read_slot(base + ns::SLOT_SETTINGS_APP_EXIT as usize) };
-    if exit_slot != base + ns::EXP_SETTINGS_APP_EXIT {
-        tracing::warn!("pause entries: settings-app exit slot holds {exit_slot:#x}; nothing installed");
+    let exit_slot_prev = unsafe { crate::host::read_slot(base + ns::SLOT_SETTINGS_APP_EXIT as usize) };
+    if exit_slot_prev != base + ns::EXP_SETTINGS_APP_EXIT && !is_committed_exec(exit_slot_prev, 1) {
+        tracing::warn!("pause entries: settings-app exit slot holds non-executable {exit_slot_prev:#x}; nothing installed");
         return;
     }
+
     IMAGE_BASE.store(base, Ordering::Release);
     ns::init(base);
-    for (name, rva, entry, hook, orig) in screen_detours {
+    for (idx, &(name, rva, entry, hook, orig)) in screen_detours.iter().enumerate() {
         if let Err(e) = crate::host::detour(base + rva, entry, hook, orig) {
             tracing::warn!("pause entries: failed to hook {name}: {e}");
             return;
         }
+        if screen_chained[idx] {
+            tracing::info!("pause entries: chained {name} hook cleanly ahead of existing host detour");
+        }
     }
-    ns::ORIG_SETTINGS_APP_EXIT.store(base + ns::EXP_SETTINGS_APP_EXIT, Ordering::Release);
+    ns::ORIG_SETTINGS_APP_EXIT.store(exit_slot_prev, Ordering::Release);
     // SAFETY: verified slot above; no executable threads run yet.
     if let Err(e) = unsafe { crate::host::write_slot(base + ns::SLOT_SETTINGS_APP_EXIT as usize, ns::hook_settings_app_exit as *const () as usize) } {
         tracing::warn!("pause entries: failed to hook the settings-app exit: {e}");
         return;
     }
+    if exit_slot_prev != base + ns::EXP_SETTINGS_APP_EXIT {
+        tracing::info!(prev = format_args!("{exit_slot_prev:#x}"), "pause entries: chained settings-app exit slot cleanly ahead of existing hook");
+    }
     if let Err(e) = crate::host::detour(base + RVA_TEXT_LOOKUP, PROLOGUE_TEXT_LOOKUP, hook_text_lookup as *const () as usize, &ORIG_TEXT_LOOKUP) {
         tracing::warn!("pause entries: failed to hook the text lookup: {e}");
         return;
     }
+    if text_chained {
+        tracing::info!("pause entries: chained text lookup hook cleanly ahead of existing host detour (LarpCity v1.4+ / native PC Settings)");
+    }
     let mut placed = 5;
     let mut swapped: Vec<(u32, usize)> = Vec::new();
-    for (name, slot, expected, hook, orig) in slots {
-        orig.store(base + expected, Ordering::Release);
+    for (idx, &(name, slot, expected, hook, orig)) in slots.iter().enumerate() {
+        let prev = slot_prevs[idx];
+        orig.store(prev, Ordering::Release);
         // SAFETY: verified slot above; no executable threads run yet.
         if let Err(e) = unsafe { crate::host::write_slot(base + slot as usize, hook) } {
             tracing::warn!("pause entries: failed to hook {name}: {e}");
@@ -1169,8 +1342,11 @@ pub fn install(base: usize) {
             }
             return;
         }
-        swapped.push((slot, base + expected));
+        if prev != base + expected {
+            tracing::info!(prev = format_args!("{prev:#x}"), "pause entries: chained {name} slot cleanly ahead of existing hook");
+        }
+        swapped.push((slot, prev));
         placed += 1;
     }
-    tracing::info!(mod_tabs = switches::groups().len(), "pause entries: {placed}/8 hooks placed");
+    tracing::info!(mod_tabs = switches::tabs().len(), "pause entries: {placed}/8 hooks placed");
 }
